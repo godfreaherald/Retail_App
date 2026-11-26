@@ -1,0 +1,153 @@
+const mysql = require('mysql2/promise'), bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken');
+let pool, ready;
+const E = (status, message) => Object.assign(new Error(message), { status });
+function db() {
+  if (pool) return pool;
+  const u = new URL(process.env.DATABASE_URL);
+  return (pool = mysql.createPool({
+    host: u.hostname, port: +u.port || 3306, user: decodeURIComponent(u.username),
+    password: decodeURIComponent(u.password), database: u.pathname.slice(1),
+    connectionLimit: 3, dateStrings: true,
+    ssl: process.env.DB_SSL === 'off' ? undefined : { minVersion: 'TLSv1.2', rejectUnauthorized: true },
+  }));
+}
+const q = async (s, a = []) => (await db().query(s, a))[0];
+const one = async (s, a) => (await q(s, a))[0];
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users(id INT AUTO_INCREMENT PRIMARY KEY,username VARCHAR(50) UNIQUE NOT NULL,pass_hash VARCHAR(100) NOT NULL,role VARCHAR(10) NOT NULL DEFAULT 'sales')`,
+  `CREATE TABLE IF NOT EXISTS products(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,kind VARCHAR(10) NOT NULL,buy DECIMAL(12,2) DEFAULT 0,sell DECIMAL(12,2) DEFAULT 0,min_stock DECIMAL(12,2) DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS packs(id INT AUTO_INCREMENT PRIMARY KEY,pid INT NOT NULL,label VARCHAR(50) NOT NULL,per_box INT NOT NULL,price DECIMAL(12,2) NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS etypes(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,pid INT NULL)`,
+  `CREATE TABLE IF NOT EXISTS tx(id INT AUTO_INCREMENT PRIMARY KEY,t VARCHAR(5) NOT NULL,d DATE NOT NULL,pid INT NULL,item_name VARCHAR(150),qty DECIMAL(12,2) DEFAULT 0,price DECIMAL(12,2) DEFAULT 0,cost DECIMAL(12,4) DEFAULT 0,per INT DEFAULT 0,amt DECIMAL(12,2) DEFAULT 0,etid INT NULL,note VARCHAR(255),user_id INT,ts BIGINT,INDEX(d),INDEX(pid))`,
+];
+const init = () => ready || (ready = (async () => { for (const s of SCHEMA) await q(s); })().catch(e => { ready = null; throw e; }));
+const sign = u => jwt.sign({ id: u.id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+async function auth(req) {
+  let t;
+  try { t = jwt.verify((req.headers.authorization || '').slice(7), process.env.JWT_SECRET); } catch { throw E(401, 'Please sign in'); }
+  const u = await one('SELECT id,username,role FROM users WHERE id=?', [t.id]);
+  if (!u) throw E(401, 'Please sign in');
+  return u;
+}
+const adm = u => { if (u.role !== 'admin') throw E(403, 'Admins only'); };
+const cred = b => {
+  const u = String(b.username || '').trim(), p = String(b.password || '');
+  if (u.length < 3 || u.length > 50 || p.length < 6) throw E(400, 'Username 3+ chars and password 6+ chars required');
+  return [u, p];
+};
+const stockOf = async () => {
+  const o = {};
+  (await q(`SELECT pid,SUM(CASE t WHEN 'rcv' THEN qty WHEN 'cnt' THEN qty WHEN 'sale' THEN -IF(per>0,qty/per,qty) ELSE 0 END) s FROM tx WHERE pid IS NOT NULL GROUP BY pid`)).forEach(r => (o[r.pid] = +r.s));
+  return o;
+};
+const CFG = {
+  products: { c: ['name', 'kind', 'buy', 'sell', 'min_stock'], f: b => [String(b.name || '').trim().slice(0, 100), b.kind === 'box' ? 'box' : 'piece', +b.buy || 0, +b.sell || 0, +b.min || 0] },
+  packs: { c: ['pid', 'label', 'per_box', 'price'], f: b => [+b.pid, String(b.label || '').trim().slice(0, 50), +b.perBox, +b.price] },
+  etypes: { c: ['name', 'pid'], f: b => [String(b.name || '').trim().slice(0, 100), b.pid ? +b.pid : null] },
+};
+async function getData(qy, me) {
+  const ok = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+  const from = ok(qy.from) ? qy.from : '1970-01-01', to = ok(qy.to) ? qy.to : '2999-12-31';
+  const [pr, pk, et, tx, stock] = await Promise.all([
+    q('SELECT * FROM products ORDER BY name'), q('SELECT * FROM packs ORDER BY per_box'), q('SELECT * FROM etypes ORDER BY name'),
+    q('SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.d BETWEEN ? AND ? ORDER BY x.ts DESC', [from, to]),
+    stockOf(),
+  ]);
+  const s = v => (v == null ? '' : String(v));
+  const o = {
+    products: pr.map(p => ({ id: s(p.id), name: p.name, kind: p.kind, buy: +p.buy, sell: +p.sell, min: +p.min_stock })),
+    packs: pk.map(k => ({ id: s(k.id), pid: s(k.pid), label: k.label, perBox: k.per_box, price: +k.price })),
+    etypes: et.map(e => ({ id: s(e.id), name: e.name, pid: s(e.pid) })),
+    tx: tx.map(t => ({ id: s(t.id), t: t.t, d: t.d, pid: s(t.pid), name: t.item_name, qty: +t.qty, price: +t.price, cost: +t.cost, per: t.per, amt: +t.amt, etid: s(t.etid), note: t.note, by: t.username, ts: +t.ts })),
+    stock,
+  };
+  if (me.role === 'admin') o.users = (await q('SELECT id,username,role FROM users ORDER BY username')).map(u => ({ ...u, id: s(u.id) }));
+  return o;
+}
+async function addTx(b, me) {
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(b.d || '') ? b.d : null;
+  if (!d) throw E(400, 'Bad date');
+  const qty = Number(b.qty), r = { t: b.t, d, pid: null, name: '', qty: 0, price: 0, cost: 0, per: 0, amt: 0, etid: null, note: String(b.note || '').slice(0, 250) };
+  if (b.t === 'sale') {
+    if (!(qty > 0)) throw E(400, 'Bad quantity');
+    const k = String(b.key || ''), iid = +k.slice(1);
+    if (k[0] === 'k') {
+      const x = await one('SELECT k.label,k.per_box,k.price,p.id pid,p.name,p.buy FROM packs k JOIN products p ON p.id=k.pid WHERE k.id=?', [iid]);
+      if (!x) throw E(400, 'Unknown item');
+      Object.assign(r, { pid: x.pid, name: x.name + ' – ' + x.label, qty, price: +x.price, cost: x.buy / x.per_box, per: x.per_box });
+    } else {
+      const x = await one("SELECT * FROM products WHERE id=? AND kind='piece'", [iid]);
+      if (!x) throw E(400, 'Unknown item');
+      Object.assign(r, { pid: x.id, name: x.name, qty, price: +x.sell, cost: +x.buy });
+    }
+  } else if (b.t === 'rcv') {
+    const p = await one('SELECT * FROM products WHERE id=?', [+b.pid]);
+    if (!p || !(qty > 0)) throw E(400, 'Bad delivery');
+    Object.assign(r, { pid: p.id, name: p.name, qty });
+  } else if (b.t === 'exp') {
+    const e = await one('SELECT * FROM etypes WHERE id=?', [+b.etid]), amt = Number(b.amt);
+    if (!e || !(amt > 0)) throw E(400, 'Bad expense');
+    Object.assign(r, { etid: e.id, pid: e.pid, name: e.name, amt });
+  } else if (b.t === 'cnt') {
+    const p = await one('SELECT * FROM products WHERE id=?', [+b.pid]);
+    if (!p || !(qty >= 0)) throw E(400, 'Bad count');
+    const sys = (await stockOf())[p.id] || 0;
+    Object.assign(r, { pid: p.id, name: p.name, qty: qty - sys, amt: qty });
+  } else throw E(400, 'Bad type');
+  const i = await q('INSERT INTO tx(t,d,pid,item_name,qty,price,cost,per,amt,etid,note,user_id,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    [r.t, r.d, r.pid, r.name, r.qty, r.price, r.cost, r.per, r.amt, r.etid, r.note, me.id, Date.now()]);
+  return i.insertId;
+}
+module.exports = async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    await init();
+    const [r, id] = [].concat(req.query.path || []), m = req.method, b = req.body || {};
+    if (r === 'status') return res.json({ setup: (await one('SELECT COUNT(*) c FROM users')).c === 0 });
+    if (r === 'setup' && m === 'POST') {
+      if ((await one('SELECT COUNT(*) c FROM users')).c > 0) throw E(403, 'Already set up');
+      const [u, p] = cred(b);
+      const i = await q("INSERT INTO users(username,pass_hash,role) VALUES(?,?,'admin')", [u, await bcrypt.hash(p, 10)]);
+      return res.json({ token: sign({ id: i.insertId }) });
+    }
+    if (r === 'login' && m === 'POST') {
+      const u = await one('SELECT * FROM users WHERE username=?', [String(b.username || '').trim()]);
+      if (!u || !(await bcrypt.compare(String(b.password || ''), u.pass_hash))) throw E(401, 'Wrong username or password');
+      return res.json({ token: sign(u) });
+    }
+    const me = await auth(req);
+    if (r === 'me') return res.json(me);
+    if (r === 'data') return res.json(await getData(req.query, me));
+    if (r === 'tx') {
+      if (m === 'POST') return res.json({ id: await addTx(b, me) });
+      if (m === 'DELETE') { adm(me); await q('DELETE FROM tx WHERE id=?', [+id]); return res.json({ ok: 1 }); }
+    }
+    if (r === 'users') {
+      adm(me);
+      if (m === 'POST') {
+        const [u, p] = cred(b);
+        try { await q("INSERT INTO users(username,pass_hash,role) VALUES(?,?,'sales')", [u, await bcrypt.hash(p, 10)]); } catch { throw E(400, 'Username already taken'); }
+        return res.json({ ok: 1 });
+      }
+      if (m === 'DELETE') { await q("DELETE FROM users WHERE id=? AND role<>'admin'", [+id]); return res.json({ ok: 1 }); }
+    }
+    if (CFG[r]) {
+      adm(me);
+      const { c, f } = CFG[r], v = f(b);
+      if (m !== 'DELETE') {
+        if (r === 'packs' ? !(v[2] > 0 && v[3] > 0 && v[0] > 0 && v[1]) : !v[0]) throw E(400, 'Missing or invalid fields');
+      }
+      if (m === 'POST') { await q(`INSERT INTO ${r}(${c.join(',')}) VALUES(${c.map(() => '?').join(',')})`, v); return res.json({ ok: 1 }); }
+      if (m === 'PUT') { await q(`UPDATE ${r} SET ${c.map(x => x + '=?').join(',')} WHERE id=?`, [...v, +id]); return res.json({ ok: 1 }); }
+      if (m === 'DELETE') {
+        if (r === 'products') await q('DELETE FROM packs WHERE pid=?', [+id]);
+        await q(`DELETE FROM ${r} WHERE id=?`, [+id]);
+        return res.json({ ok: 1 });
+      }
+    }
+    throw E(404, 'Not found');
+  } catch (e) {
+    if (!e.status) console.error(e);
+    res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error' });
+  }
+};

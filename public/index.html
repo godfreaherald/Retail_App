@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1f7a4d"><link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg"><title>Shop Stock &amp; Sales</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f4f6f4;--card:#fff;--tx:#1a2420;--mu:#66736c;--bd:#dce3de;--pr:#1f7a4d;--dn:#c0392b;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121715;--card:#1b231f;--tx:#e8efe9;--mu:#98a69d;--bd:#2c3832;--pr:#3fae7a;--dn:#e5675a}}
+*{box-sizing:border-box}html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding-bottom:70px}
+header{background:var(--pr);color:#fff;padding:12px 16px;font-weight:700;display:flex;justify-content:space-between;align-items:center}
+header small{font-weight:400;opacity:.85}
+main{max-width:720px;margin:0 auto;padding:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px;font-size:16px}label{display:block;font-size:13px;color:var(--mu);margin:8px 0 3px}
+input,select{width:100%;padding:11px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--tx);font:inherit}
+button{padding:11px 14px;border:0;border-radius:8px;background:var(--pr);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button.g{background:transparent;color:var(--dn);padding:4px 8px}button.o{background:var(--bg);color:var(--tx);border:1px solid var(--bd)}
+.w{width:100%;margin-top:12px}.row{display:flex;gap:8px}.row>*{flex:1}
+nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--bd);display:flex;padding-bottom:env(safe-area-inset-bottom,0px)}
+nav button{flex:1;background:none;color:var(--mu);border-radius:0;padding:10px 2px;font-size:12px}nav button.a{color:var(--pr)}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px 4px;border-bottom:1px solid var(--bd);text-align:left}td.n,th.n{text-align:right}
+.sc{overflow-x:auto}.big{font-size:22px;font-weight:700}.mu{color:var(--mu);font-size:13px}.neg{color:var(--dn)}.pos{color:var(--pr)}
+.kp{display:grid;grid-template-columns:1fr 1fr;gap:8px}.kp div{background:var(--bg);border-radius:8px;padding:8px}
+#msg{position:fixed;top:60px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:8px 14px;border-radius:20px;display:none;z-index:9}
+</style></head><body>
+<header><span>🍪 Shop Stock &amp; Sales</span><small id="who"></small></header>
+<main id="app"><div class="card">Loading…</div></main>
+<nav id="nav"></nav><div id="msg"></div>
+<script>
+const S={products:[],packs:[],etypes:[],tx:[],stock:{},users:[]};let tok=localStorage.getItem('tok'),admin=false,tab='sell',uid='';
+const $=s=>document.querySelector(s),h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const nid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6),M=n=>'Sh '+Math.round(n||0).toLocaleString();
+const ld=d=>{d=d||new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+let day=ld(),rp='day',rd=ld();
+function toast(t){const m=$('#msg');m.textContent=t;m.style.display='block';setTimeout(()=>m.style.display='none',2200)}
+const P=id=>S.products.find(p=>p.id===id),PK=id=>S.packs.find(p=>p.id===id);
+async function api(m,u,b){const r=await fetch('/api/'+u,{method:m,headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(r.status===401){logout();throw j}if(!r.ok)throw j;return j}
+async function put(col,o){try{const ex=(S[col]||[]).some(x=>x.id===o.id);await api(ex?'PUT':'POST',col+(ex?'/'+o.id:''),o);await load();return true}catch(e){toast(e.error||'Save failed');return false}}
+async function del(col,id){if(!confirm('Delete this record?'))return;try{await api('DELETE',col+'/'+id);await load()}catch(e){toast(e.error||'Not allowed')}}
+function logout(){localStorage.removeItem('tok');tok=null;boot()}
+async function load(){const[a,b]=range();try{Object.assign(S,await api('GET','data?from='+(a<day?a:day)+'&to='+(b>day?b:day)));render()}catch(e){}}
+// ---- items sellable
+function items(){const r=[];S.products.forEach(p=>{if(p.kind==='box'){S.packs.filter(k=>k.pid===p.id).forEach(k=>r.push({key:'k'+k.id,pid:p.id,name:p.name+' – '+k.label,price:k.price,cost:(p.buy||0)/(k.perBox||1),per:k.perBox}))}else r.push({key:'p'+p.id,pid:p.id,name:p.name,price:p.sell,cost:p.buy||0})});return r}
+// ---- views
+function nav(){const t=[['sell','🛒','Sell'],['rcv','📦','Receive'],['exp','💸','Expense'],['stk','📊','Stock'],['rep','📈','Reports']];if(admin)t.push(['adm','⚙️','Admin']);
+$('#nav').innerHTML=t.map(x=>`<button class="${tab===x[0]?'a':''}" onclick="tab='${x[0]}';render()">${x[1]}<br>${x[2]}</button>`).join('')}
+function lowBanner(){const l=S.products.filter(p=>p.min>0&&(S.stock[p.id]??0)<=p.min);return l.length?`<div class="card neg" style="border-color:var(--dn)">⚠ Low stock: ${l.map(p=>h(p.name)).join(', ')}</div>`:''}
+function render(){nav();$('#app').innerHTML=lowBanner()+({sell:vSell,rcv:vRcv,exp:vExp,stk:vStk,rep:vRep,adm:vAdm})[tab]()}
+const dayPick=()=>`<label>Date</label><input type="date" value="${day}" onchange="day=this.value;load()">`;
+function vSell(){const it=items();if(!it.length)return`<div class="card">No products yet. ${admin?'Go to Admin to add products.':'Ask admin to add products and prices.'}</div>`;
+const rows=S.tx.filter(t=>t.t==='sale'&&t.d===day).sort((a,b)=>b.ts-a.ts),tot=rows.reduce((a,t)=>a+t.qty*t.price,0);
+return`<div class="card"><h3>Record sale</h3>${dayPick()}<label>Item</label><select id="si">${it.map(i=>`<option value="${h(i.key)}">${h(i.name)} — ${M(i.price)}</option>`).join('')}</select>
+<label>Quantity</label><input id="sq" type="number" inputmode="numeric" min="1" value="1"><button class="w" onclick="addSale()">Save sale</button></div>
+<div class="card"><h3>Sales on ${h(day)} — <span class="pos">${M(tot)}</span></h3><div class="sc"><table>${rows.map(t=>`<tr><td>${h(t.name)}</td><td class="n">${t.qty} × ${t.price}</td><td class="n">${M(t.qty*t.price)}</td><td>${admin?`<button class="g" onclick="del('tx','${t.id}')">✕</button>`:''}</td></tr>`).join('')||'<tr><td class="mu">No sales yet</td></tr>'}</table></div></div>`}
+async function addSale(){const i=items().find(x=>x.key===$('#si').value),q=+$('#sq').value;if(!i||!(q>0))return toast('Enter quantity');
+if(await put('tx',{id:nid(),t:'sale',d:day,pid:i.pid,key:i.key,name:i.name,qty:q,price:i.price,cost:i.cost,per:i.per||0,by:uid,ts:Date.now()}))toast('Sale saved')}
+function vRcv(){const rows=S.tx.filter(t=>t.t==='rcv').sort((a,b)=>b.ts-a.ts).slice(0,15);
+return`<div class="card"><h3>Receive supplier delivery</h3>${dayPick()}<label>Product</label><select id="rp">${S.products.map(p=>`<option value="${p.id}">${h(p.name)} (${p.kind==='box'?'boxes':'pieces'})</option>`).join('')}</select>
+<label>Quantity received</label><input id="rq" type="number" inputmode="numeric" min="1"><label>Supplier / note (optional)</label><input id="rn"><button class="w" onclick="addRcv()">Save delivery</button></div>
+<div class="card"><h3>Recent deliveries</h3><table>${rows.map(t=>`<tr><td>${h(t.d)}</td><td>${h(P(t.pid)?.name||'?')}</td><td class="n">${t.qty}</td><td class="mu">${h(t.note||'')}</td><td>${admin?`<button class="g" onclick="del('tx','${t.id}')">✕</button>`:''}</td></tr>`).join('')||'<tr><td class="mu">None</td></tr>'}</table></div>`}
+async function addRcv(){const q=+$('#rq').value,p=$('#rp').value;if(!p||!(q>0))return toast('Enter quantity');if(await put('tx',{id:nid(),t:'rcv',d:day,pid:p,qty:q,note:$('#rn').value,by:uid,ts:Date.now()}))toast('Delivery saved'),render()}
+function vExp(){if(!S.etypes.length)return`<div class="card">No expense types yet. ${admin?'Add them in Admin.':'Ask admin to configure expense types.'}</div>`;
+const rows=S.tx.filter(t=>t.t==='exp'&&t.d===day).sort((a,b)=>b.ts-a.ts),tot=rows.reduce((a,t)=>a+t.amt,0);
+return`<div class="card"><h3>Record expense</h3>${dayPick()}<label>Expense type</label><select id="et">${S.etypes.map(e=>`<option value="${e.id}">${h(e.name)}${e.pid?' → '+h(P(e.pid)?.name||''):''}</option>`).join('')}</select>
+<label>Amount (Sh)</label><input id="ea" type="number" inputmode="decimal" min="1"><label>Note (optional)</label><input id="en"><button class="w" onclick="addExp()">Save expense</button></div>
+<div class="card"><h3>Expenses on ${h(day)} — <span class="neg">${M(tot)}</span></h3><table>${rows.map(t=>`<tr><td>${h(t.name)}</td><td class="mu">${h(t.note||'')}</td><td class="n">${M(t.amt)}</td><td>${admin?`<button class="g" onclick="del('tx','${t.id}')">✕</button>`:''}</td></tr>`).join('')||'<tr><td class="mu">None</td></tr>'}</table></div>`}
+async function addExp(){const e=S.etypes.find(x=>x.id===$('#et').value),a=+$('#ea').value;if(!e||!(a>0))return toast('Enter amount');
+if(await put('tx',{id:nid(),t:'exp',d:day,etid:e.id,name:e.name,pid:e.pid||'',amt:a,note:$('#en').value,by:uid,ts:Date.now()}))toast('Expense saved'),render()}
+function vStk(){const s=S.stock;return`<div class="card"><h3>Stock on hand</h3><table>${S.products.map(p=>{const l=+(s[p.id]??0),low=p.min>0&&l<=p.min;return`<tr><td>${h(p.name)}${low?' <b class="neg">⚠ LOW</b>':''}</td><td class="n ${low?'neg':''}">${+l.toFixed(2)} ${p.kind==='box'?'boxes':'pcs'}</td></tr>`+(p.kind==='box'?S.packs.filter(k=>k.pid===p.id).map(k=>`<tr><td class="mu">&nbsp;&nbsp;≈ ${h(k.label)} packets</td><td class="n mu">${Math.floor(l*k.perBox)}</td></tr>`).join(''):'')}).join('')||'<tr><td class="mu">No products</td></tr>'}</table></div>
+<div class="card"><h3>Stock count</h3><label>Product</label><select id="cp">${S.products.map(p=>`<option value="${p.id}">${h(p.name)}</option>`).join('')}</select><label>Physically counted now</label><input id="cq" type="number" inputmode="decimal" min="0"><label>Note (optional)</label><input id="cn"><button class="w" onclick="addCnt()">Save count</button><div class="mu" style="margin-top:6px">The difference from the system figure is saved as an adjustment.</div></div>`}
+async function addCnt(){const q=$('#cq').value;if(q==='')return toast('Enter the counted amount');if(await put('tx',{id:nid(),t:'cnt',d:day,pid:$('#cp').value,qty:+q,note:$('#cn').value}))toast('Count saved')}
+// ---- reports
+function range(){const d=new Date(rd+'T00:00');let a=new Date(d),b=new Date(d);if(rp==='week'){const w=(d.getDay()+6)%7;a.setDate(d.getDate()-w);b=new Date(a);b.setDate(a.getDate()+6)}else if(rp==='month'){a=new Date(d.getFullYear(),d.getMonth(),1);b=new Date(d.getFullYear(),d.getMonth()+1,0)}return[ld(a),ld(b)]}
+function calc(){const[a,b]=range(),tx=S.tx.filter(t=>t.d>=a&&t.d<=b),sales=tx.filter(t=>t.t==='sale'),exps=tx.filter(t=>t.t==='exp'),g=(arr,f)=>{const o={};arr.forEach(t=>{const k=f(t);(o[k]=o[k]||{q:0,a:0,c:0}),o[k].q+=t.qty||0,o[k].a+=t.qty?t.qty*t.price:t.amt,o[k].c+=t.qty?t.qty*t.cost:0});return o};
+const bySale=g(sales,t=>t.name),sT=sales.reduce((x,t)=>x+t.qty*t.price,0),cT=sales.reduce((x,t)=>x+t.qty*t.cost,0),eT=exps.reduce((x,t)=>x+t.amt,0);
+const days={};tx.forEach(t=>{const o=days[t.d]=days[t.d]||{s:0,c:0,e:0};if(t.t==='sale')o.s+=t.qty*t.price,o.c+=t.qty*t.cost;if(t.t==='exp')o.e+=t.amt});
+return{a,b,sales,exps,bySale,byType:g(exps,t=>t.name),byMan:g(sales,t=>t.by||'?'),byProdExp:g(exps,t=>P(t.pid)?.name||'General'),sT,cT,eT,gross:sT-cT,net:sT-cT-eT,days}}
+function vRep(){const r=calc(),tb=(o,c)=>Object.entries(o).map(([k,v])=>`<tr><td>${h(k)}</td>${c?`<td class="n">${v.q}</td>`:''}<td class="n">${M(v.a)}</td></tr>`).join('')||'<tr><td class="mu">—</td></tr>';
+return`<div class="card"><div class="row"><div><label>Period</label><select onchange="rp=this.value;load()">${['day','week','month'].map(x=>`<option ${rp===x?'selected':''} value="${x}">${x[0].toUpperCase()+x.slice(1)}</option>`).join('')}</select></div><div><label>Date</label><input type="date" value="${rd}" onchange="rd=this.value;load()"></div></div><div class="mu">${r.a} → ${r.b}</div></div>
+<div class="card kp"><div>Total sales<div class="big">${M(r.sT)}</div></div><div>Cost of goods<div class="big">${M(r.cT)}</div></div><div>Expenses<div class="big neg">${M(r.eT)}</div></div><div>Net profit<div class="big ${r.net<0?'neg':'pos'}">${M(r.net)}</div></div></div>
+<div class="card"><h3>Sales per product / packet size</h3><div class="sc"><table><tr><th></th><th class="n">Qty</th><th class="n">Sh</th></tr>${tb(r.bySale,1)}</table></div></div>
+<div class="card"><h3>Sales per salesman</h3><table>${tb(r.byMan)}</table></div>
+<div class="card"><h3>Expenses by type</h3><table>${tb(r.byType)}</table><h3 style="margin-top:12px">Expenses by product</h3><table>${tb(r.byProdExp)}</table></div>
+<div class="card"><h3>Per day</h3><div class="sc"><table><tr><th>Date</th><th class="n">Sales</th><th class="n">Exp</th><th class="n">Net</th></tr>${Object.keys(r.days).sort().map(d=>{const o=r.days[d];return`<tr><td>${d}</td><td class="n">${M(o.s)}</td><td class="n">${M(o.e)}</td><td class="n">${M(o.s-o.c-o.e)}</td></tr>`}).join('')||'<tr><td class="mu">—</td></tr>'}</table></div></div>
+<button class="w" onclick="xl()">⬇ Download Excel report</button>`}
+async function xl(){const r=calc(),W=XLSX.utils,wb=W.book_new(),A=(n,rows)=>W.book_append_sheet(wb,W.aoa_to_sheet(rows),n),o=(x,c)=>Object.entries(x).map(([k,v])=>c?[k,v.q,v.a]:[k,v.a]);
+A('Summary',[['Period',rp,r.a+' to '+r.b],['Total sales',r.sT],['Cost of goods',r.cT],['Gross profit',r.gross],['Expenses',r.eT],['Net profit',r.net],[],['Sales by product','Qty','Amount'],...o(r.bySale,1),[],['Sales by salesman','Amount'],...o(r.byMan),[],['Expenses by type','Amount'],...o(r.byType),[],['Expenses by product','Amount'],...o(r.byProdExp)]);
+A('Per day',[['Date','Sales','Cost','Expenses','Net'],...Object.keys(r.days).sort().map(d=>{const x=r.days[d];return[d,x.s,x.c,x.e,x.s-x.c-x.e]})]);
+A('Sales',[['Date','Item','Qty','Price','Total'],...r.sales.map(t=>[t.d,t.name,t.qty,t.price,t.qty*t.price])]);
+A('Expenses',[['Date','Type','Product','Amount','Note'],...r.exps.map(t=>[t.d,t.name,P(t.pid)?.name||'',t.amt,t.note||''])]);
+XLSX.writeFile(wb,`report-${rp}-${r.a}.xlsx`)}
+// ---- admin
+function vAdm(){const pr=S.products;
+return`<div class="card"><h3>Add product</h3><label>Name</label><input id="pn"><label>Sold as</label><select id="pk"><option value="piece">Pieces</option><option value="box">Box broken into packets</option></select>
+<div class="row"><div><label>Buying price (per piece / per box)</label><input id="pb" type="number" inputmode="decimal"></div><div><label>Selling price (pieces only)</label><input id="ps" type="number" inputmode="decimal"></div></div><label>Low-stock alert level (boxes / pieces)</label><input id="pm" type="number" inputmode="decimal"><button class="w" onclick="addProd()">Add product</button>
+${pr.length?'':'<button class="w o" onclick="seed()">Load starter products</button>'}</div>
+<div class="card"><h3>Products &amp; prices</h3>${pr.map(p=>`<div style="padding:6px 0;border-bottom:1px solid var(--bd)"><b>${h(p.name)}</b> <span class="mu">${p.kind==='box'?'box':'piece'} · buy ${M(p.buy)}${p.kind==='box'?'/box':' · sell '+M(p.sell)}</span>
+<button class="g" style="color:var(--pr)" onclick="editP('${p.id}')">Edit</button><button class="g" onclick="del('products','${p.id}')">✕</button>
+${p.kind==='box'?S.packs.filter(k=>k.pid===p.id).map(k=>`<div class="mu">• ${h(k.label)}: ${k.perBox} per box @ ${M(k.price)} <button class="g" onclick="del('packs','${k.id}')">✕</button></div>`).join('')+`<div class="row" style="margin-top:4px"><input id="kl${p.id}" placeholder="Label e.g. 50"><input id="kn${p.id}" type="number" placeholder="Packets/box"><input id="kp${p.id}" type="number" placeholder="Price"><button style="flex:0 0 auto" onclick="addPack('${p.id}')">+</button></div>`:''}</div>`).join('')||'<span class="mu">None</span>'}</div>
+<div class="card"><h3>Expense types</h3><label>Name (e.g. Chicken feeds)</label><input id="en2"><label>Tag to product</label><select id="ep"><option value="">General (no product)</option>${pr.map(p=>`<option value="${p.id}">${h(p.name)}</option>`).join('')}</select><button class="w" onclick="addET()">Add expense type</button>
+<table style="margin-top:8px">${S.etypes.map(e=>`<tr><td>${h(e.name)}</td><td class="mu">${h(P(e.pid)?.name||'General')}</td><td><button class="g" onclick="del('etypes','${e.id}')">✕</button></td></tr>`).join('')}</table></div>
+<div class="card"><h3>Salesmen &amp; staff</h3><table>${S.users.map(u=>`<tr><td>${h(u.username)}</td><td class="mu">${h(u.role)}</td><td>${u.role==='admin'?'':`<button class="g" onclick="del('users','${u.id}')">✕</button>`}</td></tr>`).join('')}</table><label>Username</label><input id="un" autocapitalize="none"><label>Password (6+ characters)</label><input id="up" type="password"><button class="w" onclick="addUser()">Add salesman</button></div>`}
+async function addProd(){const n=$('#pn').value.trim(),k=$('#pk').value;if(!n)return toast('Enter name');if(await put('products',{id:nid(),name:n,kind:k,buy:+$('#pb').value||0,sell:+$('#ps').value||0,min:+$('#pm').value||0}))render()}
+async function editP(id){const p=P(id),b=prompt('Buying price',p.buy);if(b===null)return;p.buy=+b||0;if(p.kind==='piece'){const s=prompt('Selling price',p.sell);if(s===null)return;p.sell=+s||0}const m=prompt('Low-stock alert level',p.min);if(m===null)return;p.min=+m||0;put('products',p)}
+async function addPack(pid){const l=$('#kl'+pid).value.trim(),n=+$('#kn'+pid).value,p=+$('#kp'+pid).value;if(!l||!(n>0)||!(p>0))return toast('Fill label, packets/box, price');if(await put('packs',{id:nid(),pid,label:l,perBox:n,price:p}))render()}
+async function addET(){const n=$('#en2').value.trim();if(!n)return toast('Enter name');if(await put('etypes',{id:nid(),name:n,pid:$('#ep').value}))render()}
+async function seed(){for(const [n,k] of [['Cookies','piece'],['Dates','box'],['Passion fruits','piece'],['Capsicum','piece'],['Eggs','piece']])await put('products',{id:nid(),name:n,kind:k,buy:0,sell:0});toast('Now set prices via Edit')}
+// ---- boot
+async function addUser(){const u=$('#un').value.trim(),p=$('#up').value;if(u.length<3||p.length<6)return toast('Username 3+, password 6+ characters');if(await put('users',{id:nid(),username:u,password:p}))toast('Salesman added')}
+async function boot(){
+if(!tok){$('#nav').innerHTML='';$('#who').textContent='';return loginView()}
+try{const m=await api('GET','me');admin=m.role==='admin';uid=m.username;$('#who').textContent=m.username+(admin?' (admin)':'');if(!admin&&tab==='adm')tab='sell';await load()}catch(e){}}
+async function loginView(){let setup=false;try{setup=(await(await fetch('/api/status')).json()).setup}catch(e){}
+$('#app').innerHTML=`<div class="card"><h3>${setup?'First-time setup: create the admin account':'Sign in'}</h3><label>Username</label><input id="lu" autocapitalize="none"><label>Password</label><input id="lp" type="password"><button class="w" onclick="doLogin(${setup})">${setup?'Create admin':'Sign in'}</button></div>`}
+async function doLogin(setup){try{const r=await fetch('/api/'+(setup?'setup':'login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#lu').value.trim(),password:$('#lp').value})});const j=await r.json();if(!r.ok)return toast(j.error||'Failed');tok=j.token;localStorage.setItem('tok',tok);boot()}catch(e){toast('Network error')}}
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
+boot();
+</script></body></html>
