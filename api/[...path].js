@@ -102,7 +102,8 @@ module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     await init();
-    const [r, id] = [].concat(req.query.path || []), m = req.method, b = req.body || {};
+    // const [r, id] = [].concat(req.query.path || []), m = req.method, b = req.body || {};
+    const qs = new URL(req.url, 'http://x'), [r, id] = qs.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean), m = req.method, b = req.body || {};
     if (r === 'status') return res.json({ setup: (await one('SELECT COUNT(*) c FROM users')).c === 0 });
     if (r === 'setup' && m === 'POST') {
       if ((await one('SELECT COUNT(*) c FROM users')).c > 0) throw E(403, 'Already set up');
@@ -117,7 +118,8 @@ module.exports = async (req, res) => {
     }
     const me = await auth(req);
     if (r === 'me') return res.json(me);
-    if (r === 'data') return res.json(await getData(req.query, me));
+   // if (r === 'data') return res.json(await getData(req.query, me));
+    if (r === 'data') return res.json(await getData(Object.fromEntries(qs.searchParams), me));
     if (r === 'tx') {
       if (m === 'POST') return res.json({ id: await addTx(b, me) });
       if (m === 'DELETE') { adm(me); await q('DELETE FROM tx WHERE id=?', [+id]); return res.json({ ok: 1 }); }
