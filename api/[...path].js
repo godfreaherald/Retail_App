@@ -65,11 +65,12 @@ async function getData(qy, me) {
     stock,
     mv: Object.fromEntries(mv.map(x => [x.pid, { r: +x.r || 0, s: +x.s || 0 }])),
   };
+  if (me.role === 'admin') o.counts = (await q("SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.t='cnt' ORDER BY x.ts DESC LIMIT 200")).map(t => ({ id: s(t.id), d: t.d, pid: s(t.pid), name: t.item_name, qty: +t.qty, amt: +t.amt, note: t.note, by: t.username }));
   if (me.role === 'admin') o.users = (await q('SELECT id,username,role FROM users ORDER BY username')).map(u => ({ ...u, id: s(u.id) }));
   return o;
 }
 async function addTx(b, me) {
-  if (me.role === 'admin' && (b.t === 'sale' || b.t === 'exp')) throw E(403, 'Admins cannot record sales or expenses');
+  if (me.role === 'admin' && (b.t === 'sale' || b.t === 'exp' || b.t === 'hnd')) throw E(403, 'Admins cannot record sales, expenses or handovers');
   const d = /^\d{4}-\d{2}-\d{2}$/.test(b.d || '') ? b.d : null;
   if (!d) throw E(400, 'Bad date');
   const qty = Number(b.qty), r = { t: b.t, d, pid: null, name: '', qty: 0, price: 0, cost: 0, per: 0, amt: 0, etid: null, note: String(b.note || '').slice(0, 250) };
@@ -98,7 +99,15 @@ async function addTx(b, me) {
     if (!p || !(qty >= 0)) throw E(400, 'Bad count');
     const sys = (await stockOf())[p.id] || 0;
     Object.assign(r, { pid: p.id, name: p.name, qty: qty - sys, amt: qty });
+  } else if (b.t === 'hnd') {
+    const amt = Number(b.amt);
+    if (!(amt > 0)) throw E(400, 'Bad amount');
+    Object.assign(r, { name: 'Handover', amt });
   } else throw E(400, 'Bad type');
+  if (r.t === 'sale') {
+    const need = r.per > 0 ? r.qty / r.per : r.qty, have = (await stockOf())[r.pid] || 0;
+    if (have < need - 1e-6) throw E(409, have <= 1e-6 ? `No stock of ${r.name}. Please receive new stock first (Receive tab).` : `Not enough stock of ${r.name} (system shows ${+have.toFixed(2)}). Please receive new stock first.`);
+  }
   const i = await q('INSERT INTO tx(t,d,pid,item_name,qty,price,cost,per,amt,etid,note,user_id,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
     [r.t, r.d, r.pid, r.name, r.qty, r.price, r.cost, r.per, r.amt, r.etid, r.note, me.id, Date.now()]);
   return i.insertId;
@@ -123,7 +132,23 @@ module.exports = async (req, res) => {
     const me = await auth(req);
     if (r === 'me') return res.json(me);
     if (r === 'data') return res.json(await getData(Object.fromEntries(qs.searchParams), me));
+    if (r === 'reports') {
+      adm(me);
+      const ok = s => /^\d{4}-\d{2}-\d{2}$/.test(s || ''), p = Object.fromEntries(qs.searchParams);
+      const from = ok(p.from) ? p.from : '1970-01-01', to = ok(p.to) ? p.to : '2999-12-31';
+      const detail = await q("SELECT d,item_name n,SUM(qty) q,SUM(qty*cost) c,SUM(qty*price) g FROM tx WHERE t='sale' AND d BETWEEN ? AND ? GROUP BY d,item_name ORDER BY d,item_name", [from, to]);
+      const daily = await q("SELECT d,SUM(CASE WHEN t='sale' THEN qty*price ELSE 0 END) s,SUM(CASE WHEN t='sale' THEN qty*cost ELSE 0 END) c,SUM(CASE WHEN t='exp' THEN amt ELSE 0 END) e,SUM(CASE WHEN t='hnd' THEN amt ELSE 0 END) h FROM tx WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d", [from, to]);
+      return res.json({ from, to, detail: detail.map(x => ({ d: x.d, name: x.n, qty: +x.q, cost: +x.c, gross: +x.g })), daily: daily.map(x => ({ d: x.d, s: +x.s, c: +x.c, e: +x.e, h: +x.h })) });
+    }
     if (r === 'tx') {
+      if (m === 'PUT') {
+        adm(me);
+        const x = await one("SELECT * FROM tx WHERE id=? AND t='cnt'", [+id]), c = Number(b.amt);
+        if (!x || !(c >= 0)) throw E(400, 'Bad count');
+        const sys = await one("SELECT COALESCE(SUM(CASE t WHEN 'rcv' THEN qty WHEN 'cnt' THEN qty WHEN 'sale' THEN -IF(per>0,qty/per,qty) ELSE 0 END),0) s FROM tx WHERE pid=? AND id<>? AND ts<?", [x.pid, x.id, x.ts]);
+        await q('UPDATE tx SET qty=?,amt=?,note=? WHERE id=?', [c - +sys.s, c, String(b.note || '').slice(0, 250), x.id]);
+        return res.json({ ok: 1 });
+      }
       if (m === 'POST') return res.json({ id: await addTx(b, me) });
       if (m === 'DELETE') { adm(me); await q('DELETE FROM tx WHERE id=?', [+id]); return res.json({ ok: 1 }); }
     }
