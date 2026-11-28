@@ -14,6 +14,7 @@ function db() {
 const q = async (s, a = []) => (await db().query(s, a))[0];
 const one = async (s, a) => (await q(s, a))[0];
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS hrecips(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS users(id INT AUTO_INCREMENT PRIMARY KEY,username VARCHAR(50) UNIQUE NOT NULL,pass_hash VARCHAR(100) NOT NULL,role VARCHAR(10) NOT NULL DEFAULT 'sales')`,
   `CREATE TABLE IF NOT EXISTS products(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,kind VARCHAR(10) NOT NULL,buy DECIMAL(12,2) DEFAULT 0,sell DECIMAL(12,2) DEFAULT 0,min_stock DECIMAL(12,2) DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS packs(id INT AUTO_INCREMENT PRIMARY KEY,pid INT NOT NULL,label VARCHAR(50) NOT NULL,per_box INT NOT NULL,price DECIMAL(12,2) NOT NULL)`,
@@ -43,6 +44,7 @@ const stockOf = async () => {
 const CFG = {
   products: { c: ['name', 'kind', 'buy', 'sell', 'min_stock'], f: b => [String(b.name || '').trim().slice(0, 100), b.kind === 'box' ? 'box' : 'piece', +b.buy || 0, +b.sell || 0, +b.min || 0] },
   packs: { c: ['pid', 'label', 'per_box', 'price'], f: b => [+b.pid, String(b.label || '').trim().slice(0, 50), +b.perBox, +b.price] },
+  hrecips: { c: ['name'], f: b => [String(b.name || '').trim().slice(0, 100)] },
   etypes: { c: ['name', 'pid'], f: b => [String(b.name || '').trim().slice(0, 100), b.pid ? +b.pid : null] },
 };
 async function getData(qy, me) {
@@ -50,11 +52,12 @@ async function getData(qy, me) {
   let from = ok(qy.from) ? qy.from : '1970-01-01', to = ok(qy.to) ? qy.to : '2999-12-31';
   const mine = me.role !== 'admin';
   if (mine) { const f = x => new Date(x).toISOString().slice(0, 10); from = f(Date.now() - 2 * 864e5); to = f(Date.now() + 864e5); }
-  const [pr, pk, et, tx, stock, mv] = await Promise.all([
+  const [pr, pk, et, tx, stock, mv, hr] = await Promise.all([
     q('SELECT * FROM products ORDER BY name'), q('SELECT * FROM packs ORDER BY per_box'), q('SELECT * FROM etypes ORDER BY name'),
     q('SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.d BETWEEN ? AND ?' + (mine ? ' AND x.user_id=' + (+me.id) : '') + ' ORDER BY x.ts DESC', [from, to]),
     stockOf(),
     q("SELECT pid,MAX(CASE WHEN t='rcv' THEN ts END) r,MAX(CASE WHEN t IN ('sale','cnt') THEN ts END) s FROM tx WHERE pid IS NOT NULL GROUP BY pid"),
+    q('SELECT * FROM hrecips ORDER BY name'),
   ]);
   const s = v => (v == null ? '' : String(v));
   const o = {
@@ -63,6 +66,7 @@ async function getData(qy, me) {
     etypes: et.map(e => ({ id: s(e.id), name: e.name, pid: s(e.pid) })),
     tx: tx.map(t => ({ id: s(t.id), t: t.t, d: t.d, pid: s(t.pid), name: t.item_name, qty: +t.qty, price: +t.price, cost: +t.cost, per: t.per, amt: +t.amt, etid: s(t.etid), note: t.note, by: t.username, ts: +t.ts })),
     stock,
+    hrecips: hr.map(x => ({ id: s(x.id), name: x.name })),
     mv: Object.fromEntries(mv.map(x => [x.pid, { r: +x.r || 0, s: +x.s || 0 }])),
   };
   if (me.role === 'admin') o.counts = (await q("SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.t='cnt' ORDER BY x.ts DESC LIMIT 200")).map(t => ({ id: s(t.id), d: t.d, pid: s(t.pid), name: t.item_name, qty: +t.qty, amt: +t.amt, note: t.note, by: t.username }));
@@ -100,9 +104,11 @@ async function addTx(b, me) {
     const sys = (await stockOf())[p.id] || 0;
     Object.assign(r, { pid: p.id, name: p.name, qty: qty - sys, amt: qty });
   } else if (b.t === 'hnd') {
-    const amt = Number(b.amt);
+    const amt = Number(b.amt), to = await one('SELECT * FROM hrecips WHERE id=?', [+b.etid]);
     if (!(amt > 0)) throw E(400, 'Bad amount');
-    Object.assign(r, { name: 'Handover', amt });
+    if (!to) throw E(400, 'Choose who the cash was handed over to');
+    if (!r.note.trim()) throw E(400, 'Please type the reason');
+    Object.assign(r, { etid: to.id, name: to.name, amt });
   } else throw E(400, 'Bad type');
   if (r.t === 'sale') {
     const need = r.per > 0 ? r.qty / r.per : r.qty, have = (await stockOf())[r.pid] || 0;
@@ -138,7 +144,9 @@ module.exports = async (req, res) => {
       const from = ok(p.from) ? p.from : '1970-01-01', to = ok(p.to) ? p.to : '2999-12-31';
       const detail = await q("SELECT d,item_name n,SUM(qty) q,SUM(qty*cost) c,SUM(qty*price) g FROM tx WHERE t='sale' AND d BETWEEN ? AND ? GROUP BY d,item_name ORDER BY d,item_name", [from, to]);
       const daily = await q("SELECT d,SUM(CASE WHEN t='sale' THEN qty*price ELSE 0 END) s,SUM(CASE WHEN t='sale' THEN qty*cost ELSE 0 END) c,SUM(CASE WHEN t='exp' THEN amt ELSE 0 END) e,SUM(CASE WHEN t='hnd' THEN amt ELSE 0 END) h FROM tx WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d", [from, to]);
-      return res.json({ from, to, detail: detail.map(x => ({ d: x.d, name: x.n, qty: +x.q, cost: +x.c, gross: +x.g })), daily: daily.map(x => ({ d: x.d, s: +x.s, c: +x.c, e: +x.e, h: +x.h })) });
+      const hl = await q("SELECT d,amt,item_name n,note FROM tx WHERE t='hnd' AND d BETWEEN ? AND ? ORDER BY d,ts", [from, to]);
+      const el = await q("SELECT d,amt,item_name n,note FROM tx WHERE t='exp' AND d BETWEEN ? AND ? ORDER BY d,ts", [from, to]);
+      return res.json({ from, to, handovers: hl.map(x => ({ d: x.d, amt: +x.amt, to: x.n, reason: x.note || '' })), expenses: el.map(x => ({ d: x.d, type: x.n, amt: +x.amt, note: x.note || '' })), detail: detail.map(x => ({ d: x.d, name: x.n, qty: +x.q, cost: +x.c, gross: +x.g })), daily: daily.map(x => ({ d: x.d, s: +x.s, c: +x.c, e: +x.e, h: +x.h })) });
     }
     if (r === 'tx') {
       if (m === 'PUT') {
