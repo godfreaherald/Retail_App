@@ -47,24 +47,29 @@ const CFG = {
 };
 async function getData(qy, me) {
   const ok = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
-  const from = ok(qy.from) ? qy.from : '1970-01-01', to = ok(qy.to) ? qy.to : '2999-12-31';
-  const [pr, pk, et, tx, stock] = await Promise.all([
+  let from = ok(qy.from) ? qy.from : '1970-01-01', to = ok(qy.to) ? qy.to : '2999-12-31';
+  const mine = me.role !== 'admin';
+  if (mine) { const f = x => new Date(x).toISOString().slice(0, 10); from = f(Date.now() - 2 * 864e5); to = f(Date.now() + 864e5); }
+  const [pr, pk, et, tx, stock, mv] = await Promise.all([
     q('SELECT * FROM products ORDER BY name'), q('SELECT * FROM packs ORDER BY per_box'), q('SELECT * FROM etypes ORDER BY name'),
-    q('SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.d BETWEEN ? AND ? ORDER BY x.ts DESC', [from, to]),
+    q('SELECT x.*,u.username FROM tx x LEFT JOIN users u ON u.id=x.user_id WHERE x.d BETWEEN ? AND ?' + (mine ? ' AND x.user_id=' + (+me.id) : '') + ' ORDER BY x.ts DESC', [from, to]),
     stockOf(),
+    q("SELECT pid,MAX(CASE WHEN t='rcv' THEN ts END) r,MAX(CASE WHEN t IN ('sale','cnt') THEN ts END) s FROM tx WHERE pid IS NOT NULL GROUP BY pid"),
   ]);
   const s = v => (v == null ? '' : String(v));
   const o = {
-    products: pr.map(p => ({ id: s(p.id), name: p.name, kind: p.kind, buy: +p.buy, sell: +p.sell, min: +p.min_stock })),
+    products: pr.map(p => ({ id: s(p.id), name: p.name, kind: p.kind, buy: mine ? 0 : +p.buy, sell: +p.sell, min: +p.min_stock })),
     packs: pk.map(k => ({ id: s(k.id), pid: s(k.pid), label: k.label, perBox: k.per_box, price: +k.price })),
     etypes: et.map(e => ({ id: s(e.id), name: e.name, pid: s(e.pid) })),
     tx: tx.map(t => ({ id: s(t.id), t: t.t, d: t.d, pid: s(t.pid), name: t.item_name, qty: +t.qty, price: +t.price, cost: +t.cost, per: t.per, amt: +t.amt, etid: s(t.etid), note: t.note, by: t.username, ts: +t.ts })),
     stock,
+    mv: Object.fromEntries(mv.map(x => [x.pid, { r: +x.r || 0, s: +x.s || 0 }])),
   };
   if (me.role === 'admin') o.users = (await q('SELECT id,username,role FROM users ORDER BY username')).map(u => ({ ...u, id: s(u.id) }));
   return o;
 }
 async function addTx(b, me) {
+  if (me.role === 'admin' && (b.t === 'sale' || b.t === 'exp')) throw E(403, 'Admins cannot record sales or expenses');
   const d = /^\d{4}-\d{2}-\d{2}$/.test(b.d || '') ? b.d : null;
   if (!d) throw E(400, 'Bad date');
   const qty = Number(b.qty), r = { t: b.t, d, pid: null, name: '', qty: 0, price: 0, cost: 0, per: 0, amt: 0, etid: null, note: String(b.note || '').slice(0, 250) };
@@ -102,7 +107,7 @@ module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     await init();
-    const [r, id] = [].concat(req.query.path || []), m = req.method, b = req.body || {};
+    const qs = new URL(req.url, 'http://x'), [r, id] = qs.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean), m = req.method, b = req.body || {};
     if (r === 'status') return res.json({ setup: (await one('SELECT COUNT(*) c FROM users')).c === 0 });
     if (r === 'setup' && m === 'POST') {
       if ((await one('SELECT COUNT(*) c FROM users')).c > 0) throw E(403, 'Already set up');
@@ -117,7 +122,7 @@ module.exports = async (req, res) => {
     }
     const me = await auth(req);
     if (r === 'me') return res.json(me);
-    if (r === 'data') return res.json(await getData(req.query, me));
+    if (r === 'data') return res.json(await getData(Object.fromEntries(qs.searchParams), me));
     if (r === 'tx') {
       if (m === 'POST') return res.json({ id: await addTx(b, me) });
       if (m === 'DELETE') { adm(me); await q('DELETE FROM tx WHERE id=?', [+id]); return res.json({ ok: 1 }); }
@@ -136,6 +141,10 @@ module.exports = async (req, res) => {
       const { c, f } = CFG[r], v = f(b);
       if (m !== 'DELETE') {
         if (r === 'packs' ? !(v[2] > 0 && v[3] > 0 && v[0] > 0 && v[1]) : !v[0]) throw E(400, 'Missing or invalid fields');
+      }
+      if (r === 'products' && m !== 'DELETE') {
+        v[0] = v[0].replace(/\s+/g, ' ');
+        if (await one('SELECT id FROM products WHERE LOWER(name)=LOWER(?) AND id<>?', [v[0], +id || 0])) throw E(400, 'A product with this name already exists');
       }
       if (m === 'POST') { await q(`INSERT INTO ${r}(${c.join(',')}) VALUES(${c.map(() => '?').join(',')})`, v); return res.json({ ok: 1 }); }
       if (m === 'PUT') { await q(`UPDATE ${r} SET ${c.map(x => x + '=?').join(',')} WHERE id=?`, [...v, +id]); return res.json({ ok: 1 }); }
