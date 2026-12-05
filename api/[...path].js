@@ -14,6 +14,7 @@ function db() {
 const q = async (s, a = []) => (await db().query(s, a))[0];
 const one = async (s, a) => (await q(s, a))[0];
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS payments(d DATE PRIMARY KEY,opening DECIMAL(14,2) NOT NULL DEFAULT 0,sales DECIMAL(14,2) NOT NULL DEFAULT 0,paid DECIMAL(14,2) NOT NULL DEFAULT 0,unpaid DECIMAL(14,2) NOT NULL DEFAULT 0,ts BIGINT)`,
   `CREATE TABLE IF NOT EXISTS hrecips(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS users(id INT AUTO_INCREMENT PRIMARY KEY,username VARCHAR(50) UNIQUE NOT NULL,pass_hash VARCHAR(100) NOT NULL,role VARCHAR(10) NOT NULL DEFAULT 'sales')`,
   `CREATE TABLE IF NOT EXISTS products(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,kind VARCHAR(10) NOT NULL,buy DECIMAL(12,2) DEFAULT 0,sell DECIMAL(12,2) DEFAULT 0,min_stock DECIMAL(12,2) DEFAULT 0)`,
@@ -21,7 +22,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS etypes(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,pid INT NULL)`,
   `CREATE TABLE IF NOT EXISTS tx(id INT AUTO_INCREMENT PRIMARY KEY,t VARCHAR(5) NOT NULL,d DATE NOT NULL,pid INT NULL,item_name VARCHAR(150),qty DECIMAL(12,2) DEFAULT 0,price DECIMAL(12,2) DEFAULT 0,cost DECIMAL(12,4) DEFAULT 0,per INT DEFAULT 0,amt DECIMAL(12,2) DEFAULT 0,etid INT NULL,note VARCHAR(255),user_id INT,ts BIGINT,INDEX(d),INDEX(pid))`,
 ];
-const init = () => ready || (ready = (async () => { for (const s of SCHEMA) await q(s); })().catch(e => { ready = null; throw e; }));
+const init = () => ready || (ready = (async () => { for (const s of SCHEMA) await q(s); const c = await one('SELECT COUNT(*) c FROM payments'); if (!c.c) { const m = await one("SELECT MIN(d) d FROM tx WHERE t IN ('sale','col')"); if (m && m.d) await rebuild(m.d); } })().catch(e => { ready = null; throw e; }));
 const sign = u => jwt.sign({ id: u.id }, process.env.JWT_SECRET, { expiresIn: '30d' });
 async function auth(req) {
   let t;
@@ -41,6 +42,19 @@ const stockOf = async () => {
   (await q(`SELECT pid,SUM(CASE t WHEN 'rcv' THEN qty WHEN 'cnt' THEN qty WHEN 'sale' THEN -IF(per>0,qty/per,qty) ELSE 0 END) s FROM tx WHERE pid IS NOT NULL GROUP BY pid`)).forEach(r => (o[r.pid] = +r.s));
   return o;
 };
+// Recompute the payments ledger from date `from` onward: unpaid = previous record's unpaid + sales - collected
+async function rebuild(from) {
+  const days = await q("SELECT d FROM (SELECT d FROM tx WHERE t IN ('sale','col') AND d>=? UNION SELECT d FROM payments WHERE d>=?) z ORDER BY d", [from, from]);
+  const prev = await one('SELECT unpaid FROM payments WHERE d<? ORDER BY d DESC LIMIT 1', [from]);
+  let open = prev ? +prev.unpaid : 0;
+  for (const { d } of days) {
+    const a = await one("SELECT COALESCE(SUM(CASE WHEN t='sale' THEN qty*price END),0) s, COALESCE(SUM(CASE WHEN t='col' THEN amt END),0) c, COUNT(*) n FROM tx WHERE d=? AND t IN ('sale','col')", [d]);
+    if (!a.n) { await q('DELETE FROM payments WHERE d=?', [d]); continue; }
+    const un = open + +a.s - +a.c;
+    await q('INSERT INTO payments(d,opening,sales,paid,unpaid,ts) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE opening=VALUES(opening),sales=VALUES(sales),paid=VALUES(paid),unpaid=VALUES(unpaid),ts=VALUES(ts)', [d, open, a.s, a.c, un, Date.now()]);
+    open = un;
+  }
+}
 const CFG = {
   products: { c: ['name', 'kind', 'buy', 'sell', 'min_stock'], f: b => [String(b.name || '').trim().slice(0, 100), b.kind === 'box' ? 'box' : 'piece', +b.buy || 0, +b.sell || 0, +b.min || 0] },
   packs: { c: ['pid', 'label', 'per_box', 'price'], f: b => [+b.pid, String(b.label || '').trim().slice(0, 50), +b.perBox, +b.price] },
@@ -74,9 +88,10 @@ async function getData(qy, me) {
   return o;
 }
 async function addTx(b, me) {
-  if (me.role === 'admin' && (b.t === 'sale' || b.t === 'exp' || b.t === 'hnd')) throw E(403, 'Admins cannot record sales, expenses or handovers');
+  if (me.role === 'admin' && (b.t === 'sale' || b.t === 'exp' || b.t === 'hnd' || b.t === 'col')) throw E(403, 'Admins cannot record sales, expenses, handovers or collections');
   const d = /^\d{4}-\d{2}-\d{2}$/.test(b.d || '') ? b.d : null;
   if (!d) throw E(400, 'Bad date');
+  if (d > new Date(Date.now() + 864e5).toISOString().slice(0, 10)) throw E(400, 'Date is in the future');
   const qty = Number(b.qty), r = { t: b.t, d, pid: null, name: '', qty: 0, price: 0, cost: 0, per: 0, amt: 0, etid: null, note: String(b.note || '').slice(0, 250) };
   if (b.t === 'sale') {
     if (!(qty > 0)) throw E(400, 'Bad quantity');
@@ -93,6 +108,7 @@ async function addTx(b, me) {
   } else if (b.t === 'rcv') {
     const p = await one('SELECT * FROM products WHERE id=?', [+b.pid]);
     if (!p || !(qty > 0)) throw E(400, 'Bad delivery');
+    if (!r.note.trim()) throw E(400, 'Please enter the supplier');
     Object.assign(r, { pid: p.id, name: p.name, qty });
   } else if (b.t === 'exp') {
     const e = await one('SELECT * FROM etypes WHERE id=?', [+b.etid]), amt = Number(b.amt);
@@ -109,6 +125,10 @@ async function addTx(b, me) {
     if (!to) throw E(400, 'Choose who the cash was handed over to');
     if (!r.note.trim()) throw E(400, 'Please type the reason');
     Object.assign(r, { etid: to.id, name: to.name, amt });
+  } else if (b.t === 'col') {
+    const amt = Number(b.amt);
+    if (!(amt > 0)) throw E(400, 'Enter the collected amount');
+    Object.assign(r, { name: 'Collection', amt });
   } else throw E(400, 'Bad type');
   if (r.t === 'sale') {
     const need = r.per > 0 ? r.qty / r.per : r.qty, have = (await stockOf())[r.pid] || 0;
@@ -116,6 +136,7 @@ async function addTx(b, me) {
   }
   const i = await q('INSERT INTO tx(t,d,pid,item_name,qty,price,cost,per,amt,etid,note,user_id,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
     [r.t, r.d, r.pid, r.name, r.qty, r.price, r.cost, r.per, r.amt, r.etid, r.note, me.id, Date.now()]);
+  if (r.t === 'sale' || r.t === 'col') await rebuild(r.d);
   return i.insertId;
 }
 module.exports = async (req, res) => {
@@ -138,6 +159,12 @@ module.exports = async (req, res) => {
     const me = await auth(req);
     if (r === 'me') return res.json(me);
     if (r === 'data') return res.json(await getData(Object.fromEntries(qs.searchParams), me));
+    if (r === 'payments') {
+      const ok = s => /^\d{4}-\d{2}-\d{2}$/.test(s || ''), p = Object.fromEntries(qs.searchParams);
+      const rows = await q('SELECT d,opening,sales,paid,unpaid FROM payments WHERE d BETWEEN ? AND ? ORDER BY d', [ok(p.from) ? p.from : '1970-01-01', ok(p.to) ? p.to : '2999-12-31']);
+      const last = await one('SELECT d,unpaid FROM payments ORDER BY d DESC LIMIT 1');
+      return res.json({ rows: rows.map(x => ({ d: x.d, open: +x.opening, sales: +x.sales, paid: +x.paid, unpaid: +x.unpaid })), last: last ? { d: last.d, unpaid: +last.unpaid } : null });
+    }
     if (r === 'reports') {
       adm(me);
       const ok = s => /^\d{4}-\d{2}-\d{2}$/.test(s || ''), p = Object.fromEntries(qs.searchParams);
@@ -146,7 +173,8 @@ module.exports = async (req, res) => {
       const daily = await q("SELECT d,SUM(CASE WHEN t='sale' THEN qty*price ELSE 0 END) s,SUM(CASE WHEN t='sale' THEN qty*cost ELSE 0 END) c,SUM(CASE WHEN t='exp' THEN amt ELSE 0 END) e,SUM(CASE WHEN t='hnd' THEN amt ELSE 0 END) h FROM tx WHERE d BETWEEN ? AND ? GROUP BY d ORDER BY d", [from, to]);
       const hl = await q("SELECT d,amt,item_name n,note FROM tx WHERE t='hnd' AND d BETWEEN ? AND ? ORDER BY d,ts", [from, to]);
       const el = await q("SELECT d,amt,item_name n,note FROM tx WHERE t='exp' AND d BETWEEN ? AND ? ORDER BY d,ts", [from, to]);
-      return res.json({ from, to, handovers: hl.map(x => ({ d: x.d, amt: +x.amt, to: x.n, reason: x.note || '' })), expenses: el.map(x => ({ d: x.d, type: x.n, amt: +x.amt, note: x.note || '' })), detail: detail.map(x => ({ d: x.d, name: x.n, qty: +x.q, cost: +x.c, gross: +x.g })), daily: daily.map(x => ({ d: x.d, s: +x.s, c: +x.c, e: +x.e, h: +x.h })) });
+      const dl = await q("SELECT x.d,x.item_name n,x.qty,x.note,p.kind FROM tx x LEFT JOIN products p ON p.id=x.pid WHERE x.t='rcv' AND x.d BETWEEN ? AND ? ORDER BY x.d,x.ts", [from, to]);
+      return res.json({ from, to, deliveries: dl.map(x => ({ d: x.d, name: x.n, qty: +x.qty, unit: x.kind === 'box' ? 'boxes' : 'pcs', supplier: x.note || '' })), handovers: hl.map(x => ({ d: x.d, amt: +x.amt, to: x.n, reason: x.note || '' })), expenses: el.map(x => ({ d: x.d, type: x.n, amt: +x.amt, note: x.note || '' })), detail: detail.map(x => ({ d: x.d, name: x.n, qty: +x.q, cost: +x.c, gross: +x.g })), daily: daily.map(x => ({ d: x.d, s: +x.s, c: +x.c, e: +x.e, h: +x.h })) });
     }
     if (r === 'tx') {
       if (m === 'PUT') {
@@ -158,7 +186,7 @@ module.exports = async (req, res) => {
         return res.json({ ok: 1 });
       }
       if (m === 'POST') return res.json({ id: await addTx(b, me) });
-      if (m === 'DELETE') { adm(me); await q('DELETE FROM tx WHERE id=?', [+id]); return res.json({ ok: 1 }); }
+      if (m === 'DELETE') { adm(me); const x = await one('SELECT t,d FROM tx WHERE id=?', [+id]); await q('DELETE FROM tx WHERE id=?', [+id]); if (x && (x.t === 'sale' || x.t === 'col')) await rebuild(x.d); return res.json({ ok: 1 }); }
     }
     if (r === 'users') {
       adm(me);
